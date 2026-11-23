@@ -4,18 +4,22 @@ An SKSE plugin for Skyrim SE/AE/VR. It stops one broken mesh from turning every 
 
 - **Download:** [Nexus Mods](https://www.nexusmods.com/skyrimspecialedition/mods/198519) only. This repository hosts the source code; no binaries are published here.
 - **Players:** the Nexus Mods page explains the symptom, what the plugin does, requirements and how to read the log.
-- Each Nexus file is built from the matching version tag in this repository, e.g. `v1.0.0`.
+- Each Nexus file is built from the matching version tag in this repository, e.g. `v1.1.0`.
 
 ## How it works
 
 1. Skyrim caches D3D11 input layouts by `vertexDesc & vertexShader.inputMask`. That key does not identify the vertex shader, and a failed `CreateInputLayout` is cached as NULL.
 2. Picture a normal-less mesh whose shader needs `NORMAL`/`BINORMAL`, e.g. a scalp missing `Model_Space_Normals`. It makes the creation fail, and the NULL is then bound for every mesh sharing the key. Vanilla FaceGen heads share that key.
+3. The cache can also hold a layout filed under the wrong key. When a particle system is drawn, the engine builds the particle's 40-byte layout while `RendererShadowState::vertexDesc` still holds the previous mesh's format, and caches it under that format. Every later mesh of that format is drawn with the particle layout: positions line up, UVs/normals/colours are read from the wrong bytes. Seen in-game as garbled wards, spell impacts, smoke and drips after loading one particular save, until the game restarts (the trigger was a particle on an item displayed on the player).
 
 The plugin's hooks:
 
-- **`ID3D11Device::CreateInputLayout`** (MinHook). On an engine-originated failure it parses the VS input signature (DXBC `ISGN`). It appends the missing semantics on unbound input slot 15, which reads as zero, retries, and logs the mesh, owner and plugin.
+- **`ID3D11Device::CreateInputLayout`** (MinHook). On an engine-originated failure it parses the VS input signature (DXBC `ISGN`). It appends the missing semantics on unbound input slot 15, which reads as zero, retries, and logs the mesh, owner and plugin. With `bFixVertexLayout` it also records every layout created: its elements, the creating shader's signature, and the engine's and the drawn geometry's `vertexDesc` at that moment.
 - **`ID3D11DeviceContext::IASetInputLayout`** (MinHook on the d3d11 functions). When a repaired layout is bound, it substitutes a variant built for `RendererShadowState::currentVertexShader`, so every shader sharing the key gets a register-correct layout.
-- **`BSShader::SetupGeometry`** (vtable slot 6) of the Lighting, Effect and Utility shaders. It records the geometry being set up, for attribution only.
+- **`BSShader::SetupGeometry`** (vtable slot 6) of the Lighting, Effect and Utility shaders. It records the geometry being set up, for attribution and for the check below.
+- **`ID3D11Device::CreateVertexShader`** and the immediate context's **`Draw`/`DrawIndexed`/`DrawInstanced`/`DrawIndexedInstanced`** (`bFixVertexLayout`, on by default). At the first draw of each set-up pass it compares the bound layout's element offsets with the geometry's `vertexDesc` (only when the bound stride equals the vertex size, so particles are left alone). On a mismatch it binds, for that draw only, a layout true to the format: one the engine built for that `vertexDesc` and an identical shader signature, or one assembled from the bad layout's elements at the `vertexDesc` offsets with formats copied from an engine layout of that format and built against the bound shader's bytecode. The engine's layout is put back after the draw.
+
+Logging: `iLogLevel=0` logs failures, repairs and each fixed mix-up; `1` adds hook and fix details (which draw created the bad layout, the elements of a built layout); `2` logs every layout the engine creates, with the drawn mesh and, for effects, its textures and parent nodes.
 
 ## Building
 

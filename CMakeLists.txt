@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.26)
 set(PROJECT_AUTHOR "neoscox")
 project(
   InputLayoutGuard
-  VERSION 1.0.0
+  VERSION 1.1.0
   LANGUAGES CXX)
 
 if(PROJECT_SOURCE_DIR STREQUAL PROJECT_BINARY_DIR)

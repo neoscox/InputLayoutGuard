@@ -6,8 +6,12 @@
 #include <d3d11.h>
 #include <MinHook.h>
 #include <intrin.h>
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cctype>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 
 // Input Layout Guard
@@ -24,6 +28,16 @@
 // slot reads as zero in D3D11), and creates the layout again. The cache then holds a valid layout: other meshes keep
 // rendering normally, and only the broken mesh itself renders with zeroed missing attributes. Every failure is logged
 // with the mesh, its owner and plugin, so the bad asset can be fixed.
+//
+// The same cache can also hold a layout that was created fine but filed under the wrong key. When a particle system is
+// drawn, the engine builds the particle's own layout (40-byte vertices) while its record of the current vertex format
+// still holds the format of the mesh drawn just before, and the particle layout is cached under that mesh format. Every
+// later mesh of that format is then drawn with the particle layout: positions line up, but UVs, normals and colours are
+// read from the wrong bytes (right shape, garbled colours on wards, spell impacts, smoke, drips). Which format is hit
+// depends on what happens to be drawn first after loading, so it looks tied to one save and lasts until the game is
+// restarted. With bFixVertexLayout the plugin checks, at the first draw of each mesh, that the bound layout reads the
+// vertex data at the byte offsets the mesh's own vertex description declares. If it does not, that draw gets a layout
+// that does: one the engine built for that format, or one assembled from it for the shader in use.
 
 namespace
 {
@@ -33,7 +47,15 @@ namespace
 	{
 		bool repair = true;
 		bool consoleNotify = true;
+		bool fixVertexLayout = true;
+		int  logLevel = 0;  // 0 problems and fixes, 1 + details of each fix, 2 + every layout the engine creates
 	} g_cfg;
+
+	bool LogOn(spdlog::level::level_enum a_level)
+	{
+		auto* log = spdlog::default_logger_raw();
+		return log && log->should_log(a_level);
+	}
 
 	std::string Hex(std::uint64_t v) { return std::format("0x{:X}", v); }
 
@@ -87,6 +109,7 @@ namespace
 	// ---- What is being drawn: the last shader pass set up on this thread ------------------------------------------------
 	thread_local RE::BSGeometry* t_geometry = nullptr;
 	thread_local const char*     t_shader = nullptr;
+	thread_local bool            t_fresh = false;  // a pass was set up and no draw has consumed it yet
 
 	using SetupGeometry_t = void (*)(RE::BSShader*, RE::BSRenderPass*, std::uint32_t);
 
@@ -99,6 +122,7 @@ namespace
 		{
 			t_geometry = a_pass ? a_pass->geometry : nullptr;
 			t_shader = name;
+			t_fresh = true;
 			orig(a_shader, a_pass, a_flags);
 		}
 	};
@@ -157,12 +181,58 @@ namespace
 		}
 	}
 
+	// An effect's textures and the names of the nodes above it: which NIF, art object or equipped item it belongs to.
+	void EffectIdentityRaw(RE::BSGeometry* g, char* out, std::size_t n)
+	{
+		__try {
+			out[0] = 0;
+			if (!g) {
+				return;
+			}
+			std::size_t used = 0;
+			auto*       sp = g->GetGeometryRuntimeData().shaderProperty.get();
+			auto*       esp = sp ? netimmerse_cast<RE::BSEffectShaderProperty*>(sp) : nullptr;
+			if (esp && esp->material) {
+				auto*       m = static_cast<RE::BSEffectShaderMaterial*>(esp->material);
+				const char* src = m->sourceTexturePath.c_str();
+				const char* gry = m->greyscaleTexturePath.c_str();
+				const int   w = snprintf(out, n, "texture '%s' palette '%s' |", src ? src : "", gry ? gry : "");
+				used = w > 0 ? static_cast<std::size_t>(w) : 0;
+			}
+			int depth = 0;
+			for (RE::NiAVObject* o = g->parent; o && depth < 10 && used + 1 < n; o = o->parent, ++depth) {
+				const char* nm = o->name.c_str();
+				const int   w = snprintf(out + used, n - used, " < '%s'", nm ? nm : "");
+				used += w > 0 ? static_cast<std::size_t>(w) : 0;
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			snprintf(out, n, "?");
+		}
+	}
+
+	bool ReadVertexDesc(RE::BSGeometry* g, std::uint64_t& a_out)
+	{
+		__try {
+			std::memcpy(&a_out, &g->GetGeometryRuntimeData().vertexDesc, sizeof(a_out));
+			return true;
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			return false;
+		}
+	}
+
+	std::uint64_t EngineVertexDesc()
+	{
+		auto* ss = RE::BSGraphics::RendererShadowState::GetSingleton();
+		return ss ? ss->GetRuntimeData().vertexDesc : 0;
+	}
+
 	// ---- Vertex shader input signature (DXBC ISGN chunk) ----------------------------------------------------------------
 	struct SigElement
 	{
 		const char*   name;
 		std::uint32_t index;
 		std::uint32_t componentType;  // 1 uint, 2 sint, 3 float
+		std::uint32_t reg;
 	};
 
 	std::vector<SigElement> ReadInputSignature(const void* a_bc, SIZE_T a_len)
@@ -197,10 +267,25 @@ namespace
 				if (sysValue != 0 || data + nameOff >= a_len) {
 					continue;  // SV_VertexID etc. come from the pipeline, not the layout
 				}
-				out.push_back({ reinterpret_cast<const char*>(b + data + nameOff), rd(e + 4), rd(e + 12) });
+				out.push_back({ reinterpret_cast<const char*>(b + data + nameOff), rd(e + 4), rd(e + 12), rd(e + 16) });
 			}
 		}
 		return out;
+	}
+
+	// Two shaders with the same signature text read the same semantics from the same registers: a layout built for one
+	// fits the other.
+	std::string SignatureText(const void* a_bc, SIZE_T a_len)
+	{
+		std::string s;
+		for (auto& e : ReadInputSignature(a_bc, a_len)) {
+			std::string nm(e.name);
+			for (auto& ch : nm) {
+				ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+			}
+			s += std::format("{}{}:r{}:t{};", nm, e.index, e.reg, e.componentType);
+		}
+		return s;
 	}
 
 	DXGI_FORMAT DummyFormat(std::uint32_t a_componentType)
@@ -215,13 +300,69 @@ namespace
 		}
 	}
 
-	std::string Describe(const D3D11_INPUT_ELEMENT_DESC* e, UINT n)
+	std::string Describe(const D3D11_INPUT_ELEMENT_DESC* e, UINT n, bool a_formats = false)
 	{
 		std::string s;
 		for (UINT i = 0; i < n; ++i) {
-			s += std::format("{}{}@{}+{} ", e[i].SemanticName ? e[i].SemanticName : "?", e[i].SemanticIndex, e[i].InputSlot, e[i].AlignedByteOffset);
+			s += std::format("{}{}@{}+{}", e[i].SemanticName ? e[i].SemanticName : "?", e[i].SemanticIndex, e[i].InputSlot, e[i].AlignedByteOffset);
+			s += a_formats ? std::format(" fmt {} ", static_cast<int>(e[i].Format)) : std::string(" ");
 		}
 		return s;
+	}
+
+	// ---- Records of every layout and vertex shader created (bFixVertexLayout, iLogLevel 2) ----------------------------
+	struct LayoutRec
+	{
+		std::vector<std::string>              names;  // owns the semantic strings
+		std::vector<D3D11_INPUT_ELEMENT_DESC> elements;
+		std::string                           sig;           // input signature of the shader it was created against
+		std::uint64_t                         engineVd = 0;  // the engine's current vertex format at creation
+		std::uint64_t                         geomVd = 0;    // the vertex format of the geometry being drawn at creation
+		bool                                  geomKnown = false;
+		std::string                           creator;  // what was being drawn
+	};
+	struct VsRec
+	{
+		std::string               sig;
+		std::vector<std::uint8_t> code;
+	};
+	std::mutex                                        g_recLock;
+	std::unordered_map<ID3D11InputLayout*, LayoutRec> g_layouts;     // under g_recLock
+	std::unordered_map<ID3D11VertexShader*, VsRec>    g_vs;          // under g_recLock
+	std::atomic<std::uint32_t>                        g_epoch{ 1 };  // bumped by every creation: pointers may be reused
+
+	// A layout is "true to its format" when the engine and the geometry agreed on the vertex format at its creation.
+	bool TrueTo(const LayoutRec& a_rec, std::uint64_t a_vd) { return a_rec.geomKnown && a_rec.engineVd == a_vd && a_rec.geomVd == a_vd; }
+
+	void RecordLayout(ID3D11InputLayout* a_il, const D3D11_INPUT_ELEMENT_DESC* e, UINT n, const void* bc, SIZE_T bcl)
+	{
+		LayoutRec r;
+		r.names.reserve(n);
+		for (UINT i = 0; i < n; ++i) {
+			r.names.emplace_back(e[i].SemanticName ? e[i].SemanticName : "");
+		}
+		r.elements.assign(e, e + n);
+		for (UINT i = 0; i < n; ++i) {
+			r.elements[i].SemanticName = r.names[i].c_str();
+		}
+		r.sig = SignatureText(bc, bcl);
+		r.engineVd = EngineVertexDesc();
+		r.geomKnown = t_geometry && ReadVertexDesc(t_geometry, r.geomVd);
+		char mesh[768];
+		DescribeGeometryRaw(t_geometry, mesh, sizeof(mesh));
+		r.creator = std::format("{} [{} shader]", mesh, t_shader ? t_shader : "?");
+		if (LogOn(spdlog::level::trace)) {
+			logger::trace("layout {} created: {}| engine vertexDesc {} | while drawing {} (vertexDesc {})", static_cast<const void*>(a_il), Describe(e, n, true),
+				Hex(r.engineVd), r.creator, r.geomKnown ? Hex(r.geomVd) : std::string("?"));
+			if (t_shader && t_shader[0] == 'E') {
+				char ident[1024];
+				EffectIdentityRaw(t_geometry, ident, sizeof(ident));
+				logger::trace("    effect {}", ident);
+			}
+		}
+		std::scoped_lock l(g_recLock);
+		g_layouts[a_il] = std::move(r);  // a recycled pointer simply replaces the old entry
+		g_epoch.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	// ---- CreateInputLayout guard -----------------------------------------------------------------------------------------
@@ -289,6 +430,9 @@ namespace
 		ID3D11InputLayout** out)
 	{
 		const auto hr = g_orig(d, e, n, bc, bcl, out);
+		if (SUCCEEDED(hr) && e && bc && out && *out && (g_cfg.fixVertexLayout || g_cfg.logLevel >= 2)) {
+			RecordLayout(*out, e, n, bc, bcl);
+		}
 		if (SUCCEEDED(hr) || !e || !bc) {
 			return hr;
 		}
@@ -314,10 +458,7 @@ namespace
 
 		char mesh[768];
 		DescribeGeometryRaw(t_geometry, mesh, sizeof(mesh));
-		std::uint64_t vdesc = 0;
-		if (auto* ss = RE::BSGraphics::RendererShadowState::GetSingleton()) {
-			vdesc = ss->GetRuntimeData().vertexDesc;
-		}
+		const auto vdesc = EngineVertexDesc();
 		const auto vsCrc = Crc32(static_cast<const std::uint8_t*>(bc), bcl);
 
 		HRESULT fixed = hr;
@@ -357,6 +498,24 @@ namespace
 			Notify(std::format("InputLayoutGuard: broken mesh {} - {}", SUCCEEDED(fixed) ? "repaired" : "NOT repaired", mesh));
 		}
 		return fixed;
+	}
+
+	// ---- CreateVertexShader: remember each shader's input signature and bytecode (bFixVertexLayout) --------------------
+	using CreateVS_t = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11VertexShader**);
+	CreateVS_t g_origCreateVS = nullptr;
+
+	HRESULT STDMETHODCALLTYPE HkCreateVS(ID3D11Device* d, const void* bc, SIZE_T len, ID3D11ClassLinkage* cl, ID3D11VertexShader** out)
+	{
+		const auto hr = g_origCreateVS(d, bc, len, cl, out);
+		if (SUCCEEDED(hr) && bc && out && *out) {
+			VsRec v;
+			v.sig = SignatureText(bc, len);
+			v.code.assign(static_cast<const std::uint8_t*>(bc), static_cast<const std::uint8_t*>(bc) + len);
+			std::scoped_lock l(g_recLock);
+			g_vs[*out] = std::move(v);  // a recycled pointer replaces the old entry
+			g_epoch.fetch_add(1, std::memory_order_relaxed);
+		}
+		return hr;
 	}
 
 	// ---- IASetInputLayout: swap a repaired layout for the variant matching the current vertex shader ----------------------
@@ -457,6 +616,353 @@ namespace
 		}
 	}
 
+	// ---- Vertex layout check at the first draw of each mesh (bFixVertexLayout) ------------------------------------------
+	// BSGraphics::VertexDesc: bits 0-3 hold the vertex size / 4, the 4 bits at 4a+4 the byte offset / 4 of attribute a,
+	// and the attribute flags start at bit 44.
+	std::uint32_t VdSize(std::uint64_t a_vd) { return static_cast<std::uint32_t>(a_vd & 0xF) * 4; }
+	std::uint32_t VdFlags(std::uint64_t a_vd) { return static_cast<std::uint32_t>((a_vd >> 44) & 0x7FF); }
+	std::uint32_t VdOffset(std::uint64_t a_vd, int a_attr) { return static_cast<std::uint32_t>((a_vd >> (4 * a_attr + 2)) & 0x3C); }
+
+	int AttributeOf(const char* a_sem, UINT a_index)
+	{
+		if (!a_sem || a_index != 0) {
+			return -1;
+		}
+		if (_stricmp(a_sem, "POSITION") == 0) {
+			return 0;
+		}
+		if (_stricmp(a_sem, "TEXCOORD") == 0) {
+			return 1;
+		}
+		if (_stricmp(a_sem, "NORMAL") == 0) {
+			return 3;
+		}
+		if (_stricmp(a_sem, "BINORMAL") == 0) {
+			return 4;
+		}
+		if (_stricmp(a_sem, "COLOR") == 0) {
+			return 5;
+		}
+		if (_stricmp(a_sem, "BLENDWEIGHT") == 0) {
+			return 6;
+		}
+		return -1;
+	}
+
+	// Which elements of the layout read the vertex data somewhere else than the vertex format stores them. Empty: fits.
+	std::string Misreads(const LayoutRec& a_rec, std::uint64_t a_vd)
+	{
+		std::string why;
+		for (auto& el : a_rec.elements) {
+			const int a = AttributeOf(el.SemanticName, el.SemanticIndex);
+			if (el.InputSlot != 0 || a < 0) {
+				continue;
+			}
+			if (!(VdFlags(a_vd) & (1u << a))) {
+				why += std::format("reads {}{} at byte {} but the vertex data has none; ", el.SemanticName, el.SemanticIndex, el.AlignedByteOffset);
+			} else if (el.AlignedByteOffset != VdOffset(a_vd, a)) {
+				why += std::format("reads {}{} at byte {} but it is stored at byte {}; ", el.SemanticName, el.SemanticIndex, el.AlignedByteOffset, VdOffset(a_vd, a));
+			}
+		}
+		return why;
+	}
+
+	bool SameElements(const LayoutRec& x, const LayoutRec& y)
+	{
+		if (x.elements.size() != y.elements.size()) {
+			return false;
+		}
+		for (auto& a : x.elements) {
+			bool found = false;
+			for (auto& b : y.elements) {
+				found = found || (_stricmp(a.SemanticName, b.SemanticName) == 0 && a.SemanticIndex == b.SemanticIndex && a.InputSlot == b.InputSlot);
+			}
+			if (!found) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	struct FixPlan
+	{
+		ID3D11InputLayout*                    existing = nullptr;  // an engine layout that already fits
+		std::vector<std::string>              names;               // or the elements to build one from
+		std::vector<D3D11_INPUT_ELEMENT_DESC> elements;
+		std::vector<std::uint8_t>             code;  // the bound shader's bytecode to build against
+		std::string                           misread;
+		std::string                           creator;  // what the engine was drawing when it made the bound layout
+		std::uint64_t                         creatorEngineVd = 0;
+		std::uint64_t                         creatorGeomVd = 0;
+		bool                                  creatorKnown = false;
+	};
+
+	// False: the bound layout fits (or is unknown). Never guesses a format: offsets come from the vertex format, formats
+	// from a layout the engine built true to that same format.
+	bool PlanFix(ID3D11InputLayout* a_bad, ID3D11VertexShader* a_vs, std::uint64_t a_vd, FixPlan& a_plan)
+	{
+		std::scoped_lock l(g_recLock);
+		auto             bad = g_layouts.find(a_bad);
+		if (bad == g_layouts.end()) {
+			return false;
+		}
+		a_plan.misread = Misreads(bad->second, a_vd);
+		if (a_plan.misread.empty()) {
+			return false;
+		}
+		a_plan.creator = bad->second.creator;
+		a_plan.creatorEngineVd = bad->second.engineVd;
+		a_plan.creatorGeomVd = bad->second.geomVd;
+		a_plan.creatorKnown = bad->second.geomKnown;
+		auto               vs = g_vs.find(a_vs);
+		const std::string& want = vs != g_vs.end() ? vs->second.sig : bad->second.sig;
+		for (auto& [il, rec] : g_layouts) {
+			if (il != a_bad && TrueTo(rec, a_vd) && rec.sig == want && SameElements(rec, bad->second)) {
+				a_plan.existing = il;
+				return true;
+			}
+		}
+		if (vs == g_vs.end() || vs->second.code.size() < 32) {
+			return true;  // nothing to build against: reported as not fixed
+		}
+		for (auto& el : bad->second.elements) {
+			const int a = AttributeOf(el.SemanticName, el.SemanticIndex);
+			if (el.InputSlot != 0 || a < 0 || !(VdFlags(a_vd) & (1u << a))) {
+				a_plan.names.clear();
+				a_plan.elements.clear();
+				return true;  // something this vertex data cannot supply: leave it alone
+			}
+			D3D11_INPUT_ELEMENT_DESC ne = el;
+			ne.AlignedByteOffset = VdOffset(a_vd, a);
+			bool haveFormat = false;
+			for (auto& [il, rec] : g_layouts) {
+				if (!TrueTo(rec, a_vd)) {
+					continue;
+				}
+				for (auto& le : rec.elements) {
+					if (le.InputSlot == 0 && _stricmp(le.SemanticName, el.SemanticName) == 0 && le.SemanticIndex == el.SemanticIndex && le.AlignedByteOffset == ne.AlignedByteOffset) {
+						ne.Format = le.Format;
+						haveFormat = true;
+						break;
+					}
+				}
+				if (haveFormat) {
+					break;
+				}
+			}
+			if (!haveFormat) {
+				a_plan.names.clear();
+				a_plan.elements.clear();
+				return true;
+			}
+			a_plan.names.emplace_back(el.SemanticName);
+			a_plan.elements.push_back(ne);
+		}
+		a_plan.code = vs->second.code;
+		return true;
+	}
+
+	std::atomic<std::uint64_t>        g_vtxFixed{ 0 }, g_vtxUnfixed{ 0 }, g_vtxFixedDraws{ 0 };
+	std::unordered_set<ID3D11InputLayout*> g_built;  // layouts this plugin assembled, under g_vtxSeenLock
+	std::atomic<bool>                 g_vtxNotified{ false };
+	std::mutex                        g_vtxSeenLock;
+	std::unordered_set<std::uint64_t> g_vtxSeen;  // combinations already counted and reported, under g_vtxSeenLock
+
+	// Returns the layout to draw with instead of the bound one, or nullptr to draw as is.
+	ID3D11InputLayout* CheckVertexLayout(ID3D11DeviceContext* c, ID3D11InputLayout* a_il, ID3D11VertexShader* a_vs)
+	{
+		std::uint64_t vd = 0;
+		if (!t_geometry || !ReadVertexDesc(t_geometry, vd) || vd == 0) {
+			return nullptr;
+		}
+		ID3D11Buffer* vb = nullptr;
+		UINT          stride = 0, offset = 0;
+		c->IAGetVertexBuffers(0, 1, &vb, &stride, &offset);
+		if (vb) {
+			vb->Release();
+		}
+		if (!VdSize(vd) || stride != VdSize(vd)) {
+			return nullptr;  // particles and other generated geometry carry their own vertex data and layout
+		}
+		thread_local std::unordered_map<std::uint64_t, ID3D11InputLayout*> verdict;  // nullptr: draw as is
+		thread_local std::uint32_t                                         epoch = 0;
+		const auto                                                         now = g_epoch.load(std::memory_order_relaxed);
+		if (epoch != now || verdict.size() > 100000) {
+			verdict.clear();
+			epoch = now;
+		}
+		const std::uint64_t key = (reinterpret_cast<std::uintptr_t>(a_il) * 0x9E3779B97F4A7C15ull) ^ (vd * 0xC2B2AE3D27D4EB4Full) ^
+		                          (reinterpret_cast<std::uintptr_t>(a_vs) * 0x165667B19E3779F9ull);
+		if (auto it = verdict.find(key); it != verdict.end()) {
+			if (it->second) {
+				g_vtxFixedDraws.fetch_add(1, std::memory_order_relaxed);
+			}
+			return it->second;
+		}
+		FixPlan plan;
+		if (!PlanFix(a_il, a_vs, vd, plan)) {
+			verdict[key] = nullptr;  // fits (or not a layout we know)
+			return nullptr;
+		}
+		ID3D11InputLayout* sub = plan.existing;
+		bool               built = false;
+		if (!sub && !plan.elements.empty() && g_device) {
+			for (std::size_t i = 0; i < plan.elements.size(); ++i) {
+				plan.elements[i].SemanticName = plan.names[i].c_str();
+			}
+			// outside every lock: the creation hook records the new layout
+			const auto hr = g_device->CreateInputLayout(plan.elements.data(), static_cast<UINT>(plan.elements.size()), plan.code.data(), plan.code.size(), &sub);
+			built = SUCCEEDED(hr) && sub;
+			if (!built) {
+				sub = nullptr;
+			}
+			if (LogOn(spdlog::level::debug)) {
+				logger::debug("    built layout {} for this vertex format and shader: {}(hr=0x{:08X})", static_cast<const void*>(sub),
+					Describe(plan.elements.data(), static_cast<UINT>(plan.elements.size()), true), static_cast<std::uint32_t>(hr));
+			}
+		}
+		verdict[key] = sub;
+		if (sub) {
+			g_vtxFixedDraws.fetch_add(1, std::memory_order_relaxed);
+		}
+		bool first = false;
+		bool reused = false;  // a layout this plugin assembled earlier for the same format
+		{
+			std::scoped_lock l(g_vtxSeenLock);
+			first = g_vtxSeen.insert(key).second;
+			if (built) {
+				g_built.insert(sub);
+			} else if (sub) {
+				reused = g_built.contains(sub);
+			}
+		}
+		if (first) {
+			(sub ? g_vtxFixed : g_vtxUnfixed).fetch_add(1, std::memory_order_relaxed);
+			char mesh[768];
+			DescribeGeometryRaw(t_geometry, mesh, sizeof(mesh));
+			logger::warn("Vertex layout mix-up {}: {} [{} shader] vertexDesc {}", sub ? "FIXED" : "NOT fixed", mesh, t_shader ? t_shader : "?", Hex(vd));
+			logger::warn("    the bound layout {} {}", static_cast<const void*>(a_il), plan.misread);
+			if (sub) {
+				logger::warn("    drawn with layout {} instead ({})", static_cast<const void*>(sub),
+					built ? "assembled from this vertex format for the shader in use" : reused ? "assembled earlier for this vertex format" : "the engine's own layout for this vertex format");
+			} else {
+				logger::warn("    not fixed: no layout true to this vertex format is known yet for this shader");
+			}
+			if (LogOn(spdlog::level::debug)) {
+				logger::debug("    the bound layout was built while drawing {} (engine vertexDesc {}, that geometry's vertexDesc {})", plan.creator,
+					Hex(plan.creatorEngineVd), plan.creatorKnown ? Hex(plan.creatorGeomVd) : std::string("?"));
+			}
+		}
+		if (sub && !g_vtxNotified.exchange(true)) {
+			Notify("InputLayoutGuard: fixed a vertex layout mix-up (garbled effects) - see InputLayoutGuard.log");
+		}
+		return sub;
+	}
+
+	thread_local ID3D11InputLayout* t_sub = nullptr;  // set by CheckDraw for the coming draw only
+
+	inline void CheckDraw(ID3D11DeviceContext* c)
+	{
+		t_sub = nullptr;
+		if (!t_fresh) {
+			return;
+		}
+		t_fresh = false;
+		ID3D11InputLayout*  il = nullptr;
+		ID3D11VertexShader* vs = nullptr;
+		c->IAGetInputLayout(&il);
+		c->VSGetShader(&vs, nullptr, nullptr);
+		if (il) {
+			il->Release();  // only the addresses are used
+		}
+		if (vs) {
+			vs->Release();
+		}
+		if (il && vs) {
+			t_sub = CheckVertexLayout(c, il, vs);
+		}
+	}
+
+	using DrawIndexed_t = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
+	using Draw_t = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT);
+	using DrawIndexedInstanced_t = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, INT, UINT);
+	using DrawInstanced_t = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, UINT);
+	DrawIndexed_t          g_origDI = nullptr;
+	Draw_t                 g_origD = nullptr;
+	DrawIndexedInstanced_t g_origDII = nullptr;
+	DrawInstanced_t        g_origDInst = nullptr;
+
+	// Swaps the layout for this one draw, then puts back what the engine believes is bound.
+	template <class F>
+	void DrawWith(ID3D11DeviceContext* c, F&& a_draw)
+	{
+		CheckDraw(c);
+		auto* sub = t_sub;
+		if (!sub) {
+			a_draw();
+			return;
+		}
+		ID3D11InputLayout* cur = nullptr;
+		c->IAGetInputLayout(&cur);
+		c->IASetInputLayout(sub);
+		a_draw();
+		c->IASetInputLayout(cur);
+		if (cur) {
+			cur->Release();
+		}
+	}
+
+	void STDMETHODCALLTYPE HkDrawIndexed(ID3D11DeviceContext* c, UINT a, UINT b, INT d)
+	{
+		DrawWith(c, [&] { g_origDI(c, a, b, d); });
+	}
+	void STDMETHODCALLTYPE HkDraw(ID3D11DeviceContext* c, UINT a, UINT b)
+	{
+		DrawWith(c, [&] { g_origD(c, a, b); });
+	}
+	void STDMETHODCALLTYPE HkDrawIndexedInstanced(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, INT e, UINT f)
+	{
+		DrawWith(c, [&] { g_origDII(c, a, b, d, e, f); });
+	}
+	void STDMETHODCALLTYPE HkDrawInstanced(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, UINT e)
+	{
+		DrawWith(c, [&] { g_origDInst(c, a, b, d, e); });
+	}
+
+	template <class T>
+	bool Detour(void* a_target, void* a_hook, T& a_orig, const char* a_name)
+	{
+		void*      tramp = nullptr;
+		const auto r1 = MH_CreateHook(a_target, a_hook, &tramp);
+		if (r1 == MH_OK) {
+			a_orig = reinterpret_cast<T>(tramp);  // set before enabling: the hook may fire at once
+		}
+		const auto r2 = r1 == MH_OK ? MH_EnableHook(a_target) : r1;
+		if (r2 != MH_OK) {
+			logger::warn("{} hook failed ({}) on {}", a_name, static_cast<int>(r2), ModuleOf(a_target));
+		} else {
+			logger::debug("{} hook on {}: OK", a_name, ModuleOf(a_target));
+		}
+		return r2 == MH_OK;
+	}
+
+	bool HookVertexLayoutFix(ID3D11Device* a_dev)
+	{
+		bool                 ok = Detour((*reinterpret_cast<void***>(a_dev))[12], reinterpret_cast<void*>(&HkCreateVS), g_origCreateVS, "CreateVertexShader");
+		ID3D11DeviceContext* ctx = nullptr;
+		a_dev->GetImmediateContext(&ctx);
+		if (!ctx) {
+			return false;
+		}
+		auto** vt = *reinterpret_cast<void***>(ctx);
+		ok = Detour(vt[12], reinterpret_cast<void*>(&HkDrawIndexed), g_origDI, "DrawIndexed") && ok;
+		ok = Detour(vt[13], reinterpret_cast<void*>(&HkDraw), g_origD, "Draw") && ok;
+		ok = Detour(vt[20], reinterpret_cast<void*>(&HkDrawIndexedInstanced), g_origDII, "DrawIndexedInstanced") && ok;
+		ok = Detour(vt[21], reinterpret_cast<void*>(&HkDrawInstanced), g_origDInst, "DrawInstanced") && ok;
+		ctx->Release();
+		return ok;
+	}
+
 	// ---- Install -----------------------------------------------------------------------------------------------------------
 	bool g_installed = false;
 
@@ -494,7 +1000,12 @@ namespace
 		HookSetupGeometry<1>(REL::Relocation<std::uintptr_t>{ RE::VTABLE_BSEffectShader[0] }.address(), "Effect");
 		HookSetupGeometry<2>(REL::Relocation<std::uintptr_t>{ RE::VTABLE_BSUtilityShader[0] }.address(), "Utility");
 
-		logger::info("{}: guard installed on CreateInputLayout ({}); repair={} consoleNotify={}", a_when, ModuleOf(target), g_cfg.repair, g_cfg.consoleNotify);
+		const char* fix = "off";
+		if (g_cfg.fixVertexLayout) {
+			fix = HookVertexLayoutFix(dev) ? "on" : "FAILED";
+		}
+		logger::info("{}: guard installed on CreateInputLayout ({}); repair={} consoleNotify={} fixVertexLayout={} logLevel={}", a_when, ModuleOf(target), g_cfg.repair,
+			g_cfg.consoleNotify, fix, g_cfg.logLevel);
 	}
 
 	void LoadConfig()
@@ -503,6 +1014,8 @@ namespace
 		const auto p = path.wstring();
 		g_cfg.repair = GetPrivateProfileIntW(L"General", L"bRepair", 1, p.c_str()) != 0;
 		g_cfg.consoleNotify = GetPrivateProfileIntW(L"General", L"bConsoleNotify", 1, p.c_str()) != 0;
+		g_cfg.fixVertexLayout = GetPrivateProfileIntW(L"General", L"bFixVertexLayout", 1, p.c_str()) != 0;
+		g_cfg.logLevel = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"iLogLevel", 0, p.c_str())), 0, 2);
 	}
 
 	void InitializeLog()
@@ -519,6 +1032,15 @@ namespace
 		spdlog::set_default_logger(std::move(log));
 		spdlog::set_pattern("[%H:%M:%S.%e] [%l] %v"s);
 	}
+
+	void ApplyLogLevel()
+	{
+		static constexpr spdlog::level::level_enum kLevels[] = { spdlog::level::info, spdlog::level::debug, spdlog::level::trace };
+		if (auto* log = spdlog::default_logger_raw()) {
+			log->set_level(kLevels[g_cfg.logLevel]);
+			log->flush_on(kLevels[g_cfg.logLevel]);
+		}
+	}
 }
 
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
@@ -526,6 +1048,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 	InitializeLog();
 	SKSE::Init(a_skse, false);
 	LoadConfig();
+	ApplyLogLevel();
 	logger::info("Input Layout Guard {} loaded ({})", SKSE::PluginDeclaration::GetSingleton()->GetVersion().string(), REL::Module::get().version().string());
 	SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* m) {
 		switch (m->type) {
@@ -542,7 +1065,8 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 			TryInstall("DataLoaded");
 			break;
 		case SKSE::MessagingInterface::kPostLoadGame:
-			logger::info("game loaded: {} layout failure(s) seen, {} repaired, {} per-shader swaps so far", g_failures.load(), g_repaired.load(), g_swaps.load());
+			logger::info("game loaded: {} layout failure(s) seen, {} repaired, {} per-shader swaps so far | vertex layout mix-ups: {} fixed, {} not fixed, {} draws fixed",
+				g_failures.load(), g_repaired.load(), g_swaps.load(), g_vtxFixed.load(), g_vtxUnfixed.load(), g_vtxFixedDraws.load());
 			break;
 		default:
 			break;
