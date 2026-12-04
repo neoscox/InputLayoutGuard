@@ -10,7 +10,9 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -49,6 +51,7 @@ namespace
 		bool consoleNotify = true;
 		bool fixVertexLayout = true;
 		int  logLevel = 0;  // 0 problems and fixes, 1 + details of each fix, 2 + every layout the engine creates
+		bool perfLog = false;  // log the vertex layout check's own cost every 5 s (timing it costs time too)
 	} g_cfg;
 
 	bool LogOn(spdlog::level::level_enum a_level)
@@ -330,6 +333,7 @@ namespace
 	std::unordered_map<ID3D11InputLayout*, LayoutRec> g_layouts;     // under g_recLock
 	std::unordered_map<ID3D11VertexShader*, VsRec>    g_vs;          // under g_recLock
 	std::atomic<std::uint32_t>                        g_epoch{ 1 };  // bumped by every creation: pointers may be reused
+	std::atomic<std::uint32_t>                        g_layoutEpoch{ 1 };  // bumped by every layout creation only
 
 	// A layout is "true to its format" when the engine and the geometry agreed on the vertex format at its creation.
 	bool TrueTo(const LayoutRec& a_rec, std::uint64_t a_vd) { return a_rec.geomKnown && a_rec.engineVd == a_vd && a_rec.geomVd == a_vd; }
@@ -363,6 +367,7 @@ namespace
 		std::scoped_lock l(g_recLock);
 		g_layouts[a_il] = std::move(r);  // a recycled pointer simply replaces the old entry
 		g_epoch.fetch_add(1, std::memory_order_relaxed);
+		g_layoutEpoch.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	// ---- CreateInputLayout guard -----------------------------------------------------------------------------------------
@@ -580,8 +585,33 @@ namespace
 		return a_il;
 	}
 
-	void STDMETHODCALLTYPE HkIASetIL0(ID3D11DeviceContext* c, ID3D11InputLayout* il) { g_ilOrig0(c, MaybeSwap(il)); }
-	void STDMETHODCALLTYPE HkIASetIL1(ID3D11DeviceContext* c, ID3D11InputLayout* il) { g_ilOrig1(c, MaybeSwap(il)); }
+	// The layout bound on the immediate context, as last set through these hooks. CheckDraw uses it instead of asking
+	// D3D on every draw, and now and then confirms it against IAGetInputLayout.
+	ID3D11DeviceContext*            g_imm = nullptr;  // never dereferenced through this pointer: only compared
+	std::atomic<ID3D11InputLayout*> g_immIL{ nullptr };
+	std::atomic<bool>               g_immKnown{ false };
+	bool                            g_ilTracked = false;  // the immediate context's IASetInputLayout is hooked
+
+	inline void Bound(ID3D11DeviceContext* c, ID3D11InputLayout* il)
+	{
+		if (c == g_imm) {
+			g_immIL.store(il, std::memory_order_relaxed);
+			g_immKnown.store(true, std::memory_order_release);
+		}
+	}
+
+	void STDMETHODCALLTYPE HkIASetIL0(ID3D11DeviceContext* c, ID3D11InputLayout* il)
+	{
+		auto* v = MaybeSwap(il);
+		g_ilOrig0(c, v);
+		Bound(c, v);
+	}
+	void STDMETHODCALLTYPE HkIASetIL1(ID3D11DeviceContext* c, ID3D11InputLayout* il)
+	{
+		auto* v = MaybeSwap(il);
+		g_ilOrig1(c, v);
+		Bound(c, v);
+	}
 
 	void HookIASetInputLayout(ID3D11Device* a_dev)
 	{
@@ -589,8 +619,10 @@ namespace
 		std::vector<void*>   targets;
 		ID3D11DeviceContext* ctx = nullptr;
 		a_dev->GetImmediateContext(&ctx);
+		const bool haveImmediate = ctx != nullptr;
 		if (ctx) {
 			targets.push_back((*reinterpret_cast<void***>(ctx))[17]);
+			g_imm = ctx;  // lives as long as the device
 			ctx->Release();
 		}
 		ID3D11DeviceContext* def = nullptr;
@@ -611,6 +643,7 @@ namespace
 			const auto r2 = r1 == MH_OK ? MH_EnableHook(targets[i]) : r1;
 			logger::info("IASetInputLayout hook on {}: {}", ModuleOf(targets[i]), r2 == MH_OK ? "OK" : std::format("failed ({})", static_cast<int>(r2)));
 			if (r2 == MH_OK) {
+				g_ilTracked = g_ilTracked || (i == 0 && haveImmediate);
 				++slot;
 			}
 		}
@@ -768,40 +801,63 @@ namespace
 	std::mutex                        g_vtxSeenLock;
 	std::unordered_set<std::uint64_t> g_vtxSeen;  // combinations already counted and reported, under g_vtxSeenLock
 
-	// Returns the layout to draw with instead of the bound one, or nullptr to draw as is.
-	ID3D11InputLayout* CheckVertexLayout(ID3D11DeviceContext* c, ID3D11InputLayout* a_il, ID3D11VertexShader* a_vs)
+	// ---- Cost of the check (bPerfLog=1): time spent per section, logged every 5 s -------------------------------
+	bool                       g_perf = false;
+	std::atomic<std::uint64_t> g_pDraws{ 0 }, g_pChecked{ 0 }, g_pFast{ 0 }, g_pTotal{ 0 }, g_pGet{ 0 }, g_pVb{ 0 }, g_pLook{ 0 }, g_pSwapped{ 0 };
+	inline std::uint64_t       Tsc() { return g_perf ? __rdtsc() : 0; }
+
+	struct Verdict
 	{
-		std::uint64_t vd = 0;
-		if (!t_geometry || !ReadVertexDesc(t_geometry, vd) || vd == 0) {
-			return nullptr;
-		}
-		ID3D11Buffer* vb = nullptr;
-		UINT          stride = 0, offset = 0;
-		c->IAGetVertexBuffers(0, 1, &vb, &stride, &offset);
-		if (vb) {
-			vb->Release();
-		}
-		if (!VdSize(vd) || stride != VdSize(vd)) {
-			return nullptr;  // particles and other generated geometry carry their own vertex data and layout
-		}
-		thread_local std::unordered_map<std::uint64_t, ID3D11InputLayout*> verdict;  // nullptr: draw as is
-		thread_local std::uint32_t                                         epoch = 0;
-		const auto                                                         now = g_epoch.load(std::memory_order_relaxed);
+		ID3D11InputLayout* sub = nullptr;  // draw with this instead, or nullptr: draw as is
+		bool               fits = false;   // the layout reads this vertex format correctly, whatever the shader
+	};
+
+	// Returns the layout to draw with instead of the bound one, or nullptr to draw as is. a_fits: see Verdict.
+	ID3D11InputLayout* CheckVertexLayout(ID3D11DeviceContext* c, ID3D11InputLayout* a_il, ID3D11VertexShader* a_vs, std::uint64_t vd, bool& a_fits)
+	{
+		a_fits = false;
+		const auto                                              t0 = Tsc();
+		thread_local std::unordered_map<std::uint64_t, Verdict> verdict;
+		thread_local std::uint32_t                              epoch = 0;
+		const auto                                              now = g_epoch.load(std::memory_order_relaxed);
 		if (epoch != now || verdict.size() > 100000) {
 			verdict.clear();
 			epoch = now;
 		}
 		const std::uint64_t key = (reinterpret_cast<std::uintptr_t>(a_il) * 0x9E3779B97F4A7C15ull) ^ (vd * 0xC2B2AE3D27D4EB4Full) ^
 		                          (reinterpret_cast<std::uintptr_t>(a_vs) * 0x165667B19E3779F9ull);
-		if (auto it = verdict.find(key); it != verdict.end()) {
-			if (it->second) {
+		const auto it = verdict.find(key);
+		const auto t1 = Tsc();
+		if (g_perf) {
+			g_pLook.fetch_add(t1 - t0, std::memory_order_relaxed);
+		}
+		if (it != verdict.end() && it->second.fits) {
+			a_fits = true;  // the vertex data's stride cannot change that
+			return nullptr;
+		}
+		// Only now the vertex buffer: whether to act at all depends on it.
+		ID3D11Buffer* vb = nullptr;
+		UINT          stride = 0, offset = 0;
+		c->IAGetVertexBuffers(0, 1, &vb, &stride, &offset);
+		if (vb) {
+			vb->Release();
+		}
+		if (g_perf) {
+			g_pVb.fetch_add(__rdtsc() - t1, std::memory_order_relaxed);
+		}
+		if (!VdSize(vd) || stride != VdSize(vd)) {
+			return nullptr;  // particles and other generated geometry carry their own vertex data and layout
+		}
+		if (it != verdict.end()) {
+			if (it->second.sub) {
 				g_vtxFixedDraws.fetch_add(1, std::memory_order_relaxed);
 			}
-			return it->second;
+			return it->second.sub;
 		}
 		FixPlan plan;
 		if (!PlanFix(a_il, a_vs, vd, plan)) {
-			verdict[key] = nullptr;  // fits (or not a layout we know)
+			verdict[key] = { nullptr, true };  // fits (or not a layout we know)
+			a_fits = true;
 			return nullptr;
 		}
 		ID3D11InputLayout* sub = plan.existing;
@@ -821,7 +877,7 @@ namespace
 					Describe(plan.elements.data(), static_cast<UINT>(plan.elements.size()), true), static_cast<std::uint32_t>(hr));
 			}
 		}
-		verdict[key] = sub;
+		verdict[key] = { sub, false };
 		if (sub) {
 			g_vtxFixedDraws.fetch_add(1, std::memory_order_relaxed);
 		}
@@ -861,6 +917,24 @@ namespace
 
 	thread_local ID3D11InputLayout* t_sub = nullptr;  // set by CheckDraw for the coming draw only
 
+	// Layouts known to read a vertex format correctly, per thread. That depends only on the layout and the format, so a hit
+	// needs no D3D query at all. Exact compare: a slot holds one pair, a collision only evicts.
+	struct FitSlot
+	{
+		ID3D11InputLayout* il = nullptr;
+		std::uint64_t      vd = 0;
+		std::uint32_t      epoch = 0;
+	};
+	thread_local FitSlot t_fits[256];
+
+	inline FitSlot& FitFor(ID3D11InputLayout* il, std::uint64_t vd)
+	{
+		return t_fits[((reinterpret_cast<std::uintptr_t>(il) ^ vd) * 0x9E3779B97F4A7C15ull) >> 56];
+	}
+
+	std::atomic<bool> g_trackOff{ false };  // the tracked layout once disagreed with D3D: always ask D3D from then on
+
+	// Checks the pass set up last, at its first draw; t_sub gets the layout to draw with, if the bound one misreads.
 	inline void CheckDraw(ID3D11DeviceContext* c)
 	{
 		t_sub = nullptr;
@@ -868,18 +942,69 @@ namespace
 			return;
 		}
 		t_fresh = false;
-		ID3D11InputLayout*  il = nullptr;
-		ID3D11VertexShader* vs = nullptr;
+		std::uint64_t vd = 0;
+		if (!t_geometry || !ReadVertexDesc(t_geometry, vd) || vd == 0) {
+			return;
+		}
+		const auto epoch = g_layoutEpoch.load(std::memory_order_relaxed);
+		if (c == g_imm && g_ilTracked && g_immKnown.load(std::memory_order_acquire) && !g_trackOff.load(std::memory_order_relaxed)) {
+			auto*                      il = g_immIL.load(std::memory_order_relaxed);
+			thread_local std::uint32_t n = 0;
+			if ((++n & 63) == 0) {  // now and then, confirm the tracked layout against D3D
+				ID3D11InputLayout* cur = nullptr;
+				c->IAGetInputLayout(&cur);
+				if (cur) {
+					cur->Release();
+				}
+				if (cur != il) {
+					if (cur && !g_trackOff.exchange(true)) {
+						logger::warn("the bound layout changed without IASetInputLayout ({} -> {}): checking every draw through D3D from now on",
+							static_cast<const void*>(il), static_cast<const void*>(cur));
+					}
+					il = cur;
+				}
+			}
+			if (!il) {
+				return;  // nothing bound: nothing to misread
+			}
+			if (const auto& f = FitFor(il, vd); f.il == il && f.vd == vd && f.epoch == epoch) {
+				if (g_perf) {
+					g_pFast.fetch_add(1, std::memory_order_relaxed);
+				}
+				return;
+			}
+		}
+		const auto         t0 = Tsc();
+		ID3D11InputLayout* il = nullptr;
 		c->IAGetInputLayout(&il);
-		c->VSGetShader(&vs, nullptr, nullptr);
 		if (il) {
 			il->Release();  // only the addresses are used
 		}
+		if (!il) {
+			return;
+		}
+		if (const auto& f = FitFor(il, vd); f.il == il && f.vd == vd && f.epoch == epoch) {
+			if (g_perf) {
+				g_pFast.fetch_add(1, std::memory_order_relaxed);
+			}
+			return;
+		}
+		ID3D11VertexShader* vs = nullptr;
+		c->VSGetShader(&vs, nullptr, nullptr);
 		if (vs) {
 			vs->Release();
 		}
-		if (il && vs) {
-			t_sub = CheckVertexLayout(c, il, vs);
+		if (g_perf) {
+			g_pGet.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+			g_pChecked.fetch_add(1, std::memory_order_relaxed);
+		}
+		if (!vs) {
+			return;
+		}
+		bool fits = false;
+		t_sub = CheckVertexLayout(c, il, vs, vd, fits);
+		if (fits) {
+			FitFor(il, vd) = { il, vd, epoch };
 		}
 	}
 
@@ -896,8 +1021,16 @@ namespace
 	template <class F>
 	void DrawWith(ID3D11DeviceContext* c, F&& a_draw)
 	{
+		const auto t0 = Tsc();
 		CheckDraw(c);
 		auto* sub = t_sub;
+		if (g_perf) {
+			g_pTotal.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+			g_pDraws.fetch_add(1, std::memory_order_relaxed);
+			if (sub) {
+				g_pSwapped.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
 		if (!sub) {
 			a_draw();
 			return;
@@ -963,6 +1096,41 @@ namespace
 		return ok;
 	}
 
+	// Every 5 s: draws seen, passes checked, and the time the check took, total and per section.
+	void StartPerfLog()
+	{
+		std::thread([] {
+			LARGE_INTEGER f{}, q0{}, q1{};
+			QueryPerformanceFrequency(&f);
+			QueryPerformanceCounter(&q0);
+			const auto c0 = __rdtsc();
+			std::this_thread::sleep_for(std::chrono::milliseconds(250));
+			QueryPerformanceCounter(&q1);
+			const auto   c1 = __rdtsc();
+			const double ns = static_cast<double>(q1.QuadPart - q0.QuadPart) * 1e9 / static_cast<double>(f.QuadPart);
+			const double tscPerNs = static_cast<double>(c1 - c0) / ns;
+			logger::info("[perf] timer: {:.3f} TSC ticks per ns", tscPerNs);
+			for (;;) {
+				std::this_thread::sleep_for(std::chrono::seconds(5));
+				const double draws = static_cast<double>(g_pDraws.exchange(0));
+				const double checked = static_cast<double>(g_pChecked.exchange(0));
+				const double fast = static_cast<double>(g_pFast.exchange(0));
+				const double total = static_cast<double>(g_pTotal.exchange(0)) / tscPerNs;  // ns
+				const double get = static_cast<double>(g_pGet.exchange(0)) / tscPerNs;
+				const double vb = static_cast<double>(g_pVb.exchange(0)) / tscPerNs;
+				const double look = static_cast<double>(g_pLook.exchange(0)) / tscPerNs;
+				const auto   swapped = g_pSwapped.exchange(0);
+				if (draws == 0) {
+					continue;
+				}
+				logger::info("[perf] 5 s: {:.0f} draws/s, {:.0f} checked/s, {:.0f} known to fit/s | check cost {:.2f} ms per second ({:.0f} ns per draw) | "
+							  "sections per checked draw: layout+shader query {:.0f} ns, vertex buffer {:.0f} ns, lookup {:.0f} ns | swapped draws {}",
+					draws / 5, checked / 5, fast / 5, total / 5e6, total / draws, checked ? get / checked : 0.0, checked ? vb / checked : 0.0,
+					checked ? look / checked : 0.0, swapped);
+			}
+		}).detach();
+	}
+
 	// ---- Install -----------------------------------------------------------------------------------------------------------
 	bool g_installed = false;
 
@@ -1002,7 +1170,11 @@ namespace
 
 		const char* fix = "off";
 		if (g_cfg.fixVertexLayout) {
+			g_perf = g_cfg.perfLog;  // before the draw hooks: a draw must never see it change mid-way
 			fix = HookVertexLayoutFix(dev) ? "on" : "FAILED";
+			if (g_perf) {
+				StartPerfLog();
+			}
 		}
 		logger::info("{}: guard installed on CreateInputLayout ({}); repair={} consoleNotify={} fixVertexLayout={} logLevel={}", a_when, ModuleOf(target), g_cfg.repair,
 			g_cfg.consoleNotify, fix, g_cfg.logLevel);
@@ -1016,6 +1188,7 @@ namespace
 		g_cfg.consoleNotify = GetPrivateProfileIntW(L"General", L"bConsoleNotify", 1, p.c_str()) != 0;
 		g_cfg.fixVertexLayout = GetPrivateProfileIntW(L"General", L"bFixVertexLayout", 1, p.c_str()) != 0;
 		g_cfg.logLevel = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"iLogLevel", 0, p.c_str())), 0, 2);
+		g_cfg.perfLog = GetPrivateProfileIntW(L"General", L"bPerfLog", 0, p.c_str()) != 0;
 	}
 
 	void InitializeLog()
